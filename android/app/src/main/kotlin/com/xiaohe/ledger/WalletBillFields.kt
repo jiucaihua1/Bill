@@ -37,6 +37,8 @@ internal object WalletBillFields {
         "商户名称", "商户全称", "商家名称", "收款方",
     )
     private val statusAdornment = Regex("""^[^\p{L}]+|[^\p{L}]+$""")
+    private val receiptLabels = wechatCheckoutLabels + purchaseMerchantLabels + purchaseProductLabels +
+        setOf("商品", "当前状态", "支付时间", "创建时间", "交易单号", "商户单号", "付款方", "对方账户", "转账备注")
 
     data class WechatDetail(
         val amount: Double,
@@ -203,10 +205,11 @@ internal object WalletBillFields {
     fun field(lines: List<String>, vararg labels: String): String? {
         for ((index, line) in lines.withIndex()) {
             for (label in labels) {
-                if (line == label) return lines.getOrNull(index + 1)
-                if (line.startsWith("$label:") || line.startsWith("$label ")) {
-                    return line.removePrefix(label).trimStart(':', ' ').takeIf(String::isNotEmpty)
-                }
+                if (line != label && !line.startsWith("$label:") && !line.startsWith("$label ")) continue
+                val inline = line.removePrefix(label).trimStart(':', ' ')
+                if (inline.isNotEmpty()) return inline
+                val next = lines.getOrNull(index + 1) ?: continue
+                if (receiptLabels.none { next == it || next.startsWith("$it:") || next.startsWith("$it ") }) return next
             }
         }
         return null

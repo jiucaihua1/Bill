@@ -83,6 +83,10 @@ object AutoBillOverlay {
                     val id = call.arguments as? String
                     result.success(id?.let(AutoBillParser::wechatNoteSupplement))
                 }
+                "keepEditedWechatNote" -> {
+                    (call.arguments as? String)?.let(AutoBillParser::keepEditedNote)
+                    result.success(null)
+                }
                 "alipayNoteSupplement" -> {
                     val id = call.arguments as? String
                     result.success(id?.let(AutoBillParser::alipayNoteSupplement))
@@ -94,6 +98,10 @@ object AutoBillOverlay {
 
     internal fun enrichWechatNote(supplement: Map<String, Any>) {
         handler.post {
+            current?.takeIf { it.id == supplement["id"] }?.renderer?.let {
+                MethodChannel(it.dartExecutor.binaryMessenger, "verifin/auto_bill_overlay_view")
+                    .invokeMethod("enrichWechatNote", supplement)
+            }
             if (ready && ::ledgerChannel.isInitialized) {
                 ledgerChannel.invokeMethod("enrichWechatNote", supplement)
             }

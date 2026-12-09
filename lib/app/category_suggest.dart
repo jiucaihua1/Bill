@@ -225,18 +225,28 @@ EntrySuggestion suggestEntry({
 
   final exemplar = ofType.first.entry;
   final matchedNoteCategoryId = noteCategoryId ?? categoryId;
-  final noteEntry = matchedNoteCategoryId == null
-      ? exemplar
-      : ofType
-            .where((scored) => scored.entry.categoryId == matchedNoteCategoryId)
-            .firstOrNull
-            ?.entry;
-  final exemplarNote = noteEntry?.note.trim() ?? '';
+  // Amount and time can identify a category even when the purchase contents vary.
+  // Only repeat a note for an established, consistent amount/category combination.
+  final noteMatches = ofType
+      .map((scored) => scored.entry)
+      .where(
+        (entry) =>
+            entry.categoryId == (matchedNoteCategoryId ?? '') &&
+            entry.currencyCode == currencyCode &&
+            entry.amount == amount,
+      );
+  String? recurringNote;
+  if (noteMatches.length >= 2) {
+    final notes = noteMatches.map((entry) => entry.note.trim()).toSet();
+    if (notes.length == 1 && notes.first.isNotEmpty) {
+      recurringNote = notes.first;
+    }
+  }
   return EntrySuggestion(
     type: type,
     categoryId: categoryId,
     tagIds: exemplar.tagIds.isEmpty ? null : List<String>.of(exemplar.tagIds),
-    note: exemplarNote.isEmpty ? null : exemplarNote,
+    note: recurringNote,
   );
 }
 

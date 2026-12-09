@@ -30,9 +30,15 @@ Future<void> runAutoBillOverlay() async {
     Map<String, Object?>.from(payload['ledger']! as Map),
   );
   final draft = Map<String, Object?>.from(payload['draft']! as Map);
+  final remarks = StreamController<Map<Object?, Object?>>.broadcast();
   final navigator = GlobalKey<NavigatorState>();
   Future<void> close() => channel.invokeMethod<void>('close');
   channel.setMethodCallHandler((call) async {
+    if (call.method == 'enrichWechatNote') {
+      final fields = call.arguments;
+      if (fields is Map<Object?, Object?>) remarks.add(fields);
+      return;
+    }
     if (call.method != 'back') return;
     final context = navigator.currentContext;
     if (context != null && MediaQuery.viewInsetsOf(context).bottom > 0) {
@@ -70,6 +76,7 @@ Future<void> runAutoBillOverlay() async {
             child: AutoConfirmCaptureSheet(
               data: data,
               draft: draft,
+              remarks: remarks.stream,
               preview: payload['preview'] == true,
               keyboardHandledByWindow: true,
               onSave: (changes) async {
@@ -117,6 +124,7 @@ Future<void> showAutoConfirmCaptureSheet(
     builder: (sheetContext) => AutoConfirmCaptureSheet(
       data: data,
       draft: draft,
+      remarks: AutoBillOverlayBridge.wechatRemarks,
       preview: preview,
       onSave: (changes) async {
         final saved = await AutoBillOverlayBridge.commit(controller, {
@@ -144,6 +152,7 @@ class AutoConfirmCaptureSheet extends StatefulWidget {
     required this.draft,
     required this.onSave,
     required this.onClose,
+    this.remarks,
     this.preview = false,
     this.keyboardHandledByWindow = false,
   });
@@ -152,6 +161,7 @@ class AutoConfirmCaptureSheet extends StatefulWidget {
   final Map<String, Object?> draft;
   final Future<bool> Function(Map<String, Object?>) onSave;
   final ValueChanged<bool> onClose;
+  final Stream<Map<Object?, Object?>>? remarks;
   final bool preview;
   final bool keyboardHandledByWindow;
 
@@ -170,6 +180,8 @@ class _AutoConfirmCaptureSheetState extends State<AutoConfirmCaptureSheet> {
   String _accountId = '';
   String? _toAccountId;
   late TextEditingController _noteController;
+  bool _noteEdited = false;
+  StreamSubscription<Map<Object?, Object?>>? _remarkSubscription;
   final List<String> _tagIds = <String>[];
   Tag? _platformTag;
   late final List<Tag> _availableTags;
@@ -193,6 +205,20 @@ class _AutoConfirmCaptureSheetState extends State<AutoConfirmCaptureSheet> {
     _noteController = TextEditingController(
       text: widget.draft['note'] as String? ?? '',
     );
+    _remarkSubscription = widget.remarks?.listen((fields) {
+      final note = fields['note'];
+      final previous = fields['previousNotes'];
+      if (!_noteEdited &&
+          _type == EntryType.expense &&
+          fields['id'] == widget.draft['id'] &&
+          fields['occurredAt'] == widget.draft['occurredAt'] &&
+          fields['amount'] == _amount &&
+          previous is List &&
+          previous.contains(_noteController.text) &&
+          note is String) {
+        _noteController.text = note;
+      }
+    });
     final categories = _categoriesForType(_type);
     final fields = widget.data.fields;
     final categoryId = fields['suggestedCategoryId'];
@@ -220,6 +246,7 @@ class _AutoConfirmCaptureSheetState extends State<AutoConfirmCaptureSheet> {
 
   @override
   void dispose() {
+    unawaited(_remarkSubscription?.cancel());
     _noteController.dispose();
     super.dispose();
   }
@@ -345,6 +372,7 @@ class _AutoConfirmCaptureSheetState extends State<AutoConfirmCaptureSheet> {
       'accountId': _accountId,
       'toAccountId': _toAccountId,
       'note': _noteController.text,
+      'noteEdited': _noteEdited,
       'tagIds': _tagIds
           .where((id) => id != AutoBillSuggestions.draftTagId)
           .toList(),
@@ -659,6 +687,7 @@ class _AutoConfirmCaptureSheetState extends State<AutoConfirmCaptureSheet> {
                                     label: Text(note),
                                     selected: editing.text == note,
                                     onTap: () {
+                                      _noteEdited = true;
                                       _noteController.value = TextEditingValue(
                                         text: note,
                                         selection: TextSelection.collapsed(
@@ -689,6 +718,7 @@ class _AutoConfirmCaptureSheetState extends State<AutoConfirmCaptureSheet> {
                         Expanded(
                           child: TextField(
                             controller: _noteController,
+                            onChanged: (_) => _noteEdited = true,
                             maxLines: 1,
                             textInputAction: TextInputAction.done,
                             decoration: InputDecoration(

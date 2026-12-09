@@ -68,7 +68,7 @@ void main() {
       expect(suggestion.isEmpty, isTrue);
     });
 
-    test('exact amount carries type, category, tags and note', () {
+    test('one exact amount carries type, category and tags only', () {
       final history = <LedgerEntry>[
         _e(
           type: EntryType.expense,
@@ -78,12 +78,12 @@ void main() {
           tagIds: <String>['tag-drink'],
         ),
       ];
-      // 再次输入 2.8：应带出支出 + 咖啡分类 + 标签 + 备注「水」。
+      // 单笔历史不足以确认本次买的商品。
       final s = _suggest(history: history, amount: 2.8);
       expect(s.type, EntryType.expense);
       expect(s.categoryId, 'coffee');
       expect(s.tagIds, <String>['tag-drink']);
-      expect(s.note, '水');
+      expect(s.note, isNull);
     });
 
     test('tiny amount recorded as income is inferred as income', () {

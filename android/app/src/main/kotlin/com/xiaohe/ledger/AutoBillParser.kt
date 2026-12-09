@@ -73,7 +73,7 @@ object AutoBillParser {
     const val DETECTION_CHANNEL_ID = "verifin_auto_bill_detected"
     private data class RecentBill(
         val pkg: String,
-        val bill: ParsedBill,
+        var bill: ParsedBill,
         val capturedAt: Long,
         val wechatPurchaseSession: Long?,
     ) {
@@ -81,6 +81,8 @@ object AutoBillParser {
         var draftId: String? = null
         var occurredAt: Long? = null
         var noteSupplement: String? = null
+        val previousWechatNotes = mutableSetOf<String>()
+        var noteEdited = false
         var wechatRetryNotified = false
     }
     private val recentBills = mutableListOf<RecentBill>()
@@ -220,6 +222,7 @@ object AutoBillParser {
             (previous.third == null || bill.orderNumber == null || previous.third == bill.orderNumber)
         ) {
             WalletRemarkTrace.draft(pkg, "screen_duplicate", bill)
+            if (pkg == PKG_WECHAT) enrichRepeatedWechatScreen(context, bill)
             if (pkg != PKG_ALIPAY) return true
             val now = SystemClock.elapsedRealtime()
             val wallTime = System.currentTimeMillis()
@@ -400,11 +403,14 @@ object AutoBillParser {
         if (!isAutoEnabled(context) || !isPlatformEnabled(context, PKG_WECHAT)) return true
         val detail = receiptRows?.let(WalletBillFields::wechatDetail) ?: WalletBillFields.wechatDetail(text)
             ?: return true
+        val suffix = WalletBillFields.last4(detail.paymentMethod)
         val now = SystemClock.elapsedRealtime()
         val original = recentBills.singleOrNull { candidate ->
             candidate.wechatPurchaseSession != null && candidate.draftId != null &&
                 now - candidate.capturedAt < DRAFT_TTL_MS &&
-                candidate.bill.amount == detail.amount && candidate.bill.merchant?.let {
+                candidate.bill.amount == detail.amount &&
+                (suffix == null || candidate.bill.bankLast4 == null || suffix == candidate.bill.bankLast4) &&
+                candidate.bill.merchant?.let {
                     WalletBillFields.sameWechatMerchant(it, detail.merchant)
                 } != false && candidate.occurredAt?.let {
                     kotlin.math.abs(it - detail.paidAt) <= WECHAT_DETAIL_TIME_TOLERANCE_MS
@@ -421,35 +427,64 @@ object AutoBillParser {
             )
             original.wechatRetryNotified = notifyWechatRetry(context, retry, id)
         }
-        val product = detail.product ?: return true
-        if (original.bill.merchant.isNullOrBlank()) return true
-        val originalNote = AutoBillRules.note(original.bill)
-        if (original.noteSupplement != null || originalNote.split(" · ").contains(product)) return true
-        val note = "$originalNote · $product"
+        enrichWechatDraft(context, original, original.bill.copy(
+            merchant = detail.merchant, product = detail.product, paymentMethod = detail.paymentMethod, bankLast4 = suffix,
+        ))
+        return true
+    }
+
+    private fun enrichWechatDraft(
+        context: Context, original: RecentBill, observed: ParsedBill,
+    ) {
+        val id = original.draftId ?: return
+        if (original.noteEdited) return
+        val known = original.bill
+        if (known.merchant != null && observed.merchant != null &&
+            !WalletBillFields.sameWechatMerchant(known.merchant, observed.merchant)
+        ) return
+        val before = original.noteSupplement ?: original.previousWechatNotes.firstOrNull() ?: AutoBillRules.note(known)
+        val bill = known.copy(
+            merchant = known.merchant ?: observed.merchant, product = known.product ?: observed.product,
+            paymentMethod = known.paymentMethod ?: observed.paymentMethod, bankLast4 = known.bankLast4 ?: observed.bankLast4,
+        )
+        original.bill = bill
+        if (bill.paymentMethod != known.paymentMethod || bill.bankLast4 != known.bankLast4) {
+            AutoBillRules.updateWechatCapture(id, bill)
+        }
+        if (bill.merchant.isNullOrBlank() && bill.product.isNullOrBlank()) return
+        val note = AutoBillRules.note(bill)
+        if (note == before) return
+        original.previousWechatNotes.add(before)
         original.noteSupplement = note
         val prefs = context.getSharedPreferences(AutoCapturePermissions.PREFS_NAME, Context.MODE_PRIVATE)
         try {
             prefs.getString(DRAFT_PREFIX + id, null)?.let { raw ->
                 val draft = JSONObject(raw)
-                if (draft.optString("note") == originalNote) {
-                    prefs.edit().putString(DRAFT_PREFIX + id, draft.put("note", note).toString()).apply()
+                if (draft.optString("note") in original.previousWechatNotes) {
+                    draft.put("note", note).put("merchant", bill.merchant).put("product", bill.product)
+                    prefs.edit().putString(DRAFT_PREFIX + id, draft.toString()).apply()
                 }
             }
         } catch (_: org.json.JSONException) {
             Log.w("VeriAutoBill", "Stored WeChat draft could not be enriched")
         }
         wechatNoteSupplement(id)?.let(AutoBillOverlay::enrichWechatNote)
-        return true
+    }
+
+    @Synchronized
+    internal fun keepEditedNote(id: String) {
+        recentBills.filter { it.draftId == id }.forEach { it.noteEdited = true }
     }
 
     @Synchronized
     internal fun wechatNoteSupplement(id: String): Map<String, Any>? {
-        val recent = recentBills.firstOrNull { it.draftId == id } ?: return null
-        if (SystemClock.elapsedRealtime() - recent.capturedAt >= DRAFT_TTL_MS) return null
+        val recent = recentBills.firstOrNull { it.draftId == id && it.wechatPurchaseSession != null } ?: return null
+        if (recent.noteEdited || SystemClock.elapsedRealtime() - recent.capturedAt >= DRAFT_TTL_MS) return null
         val note = recent.noteSupplement ?: return null
         val timestamp = recent.occurredAt ?: return null
         return mapOf(
-            "id" to id, "before" to AutoBillRules.note(recent.bill), "note" to note,
+            "id" to id, "before" to recent.previousWechatNotes.last(), "note" to note,
+            "previousNotes" to recent.previousWechatNotes.toList(),
             "amount" to recent.bill.amount, "occurredAt" to timestamp,
         )
     }
@@ -540,9 +575,22 @@ object AutoBillParser {
     @Synchronized
     private fun dispatchScreenBill(context: Context, pkg: String, bill: ParsedBill, onNew: () -> Unit = {}) {
         val key = Triple(bill.type, bill.amount, bill.orderNumber ?: bill.occurredAt?.toString())
-        if (lastScreenBills.put(pkg, key) == key) return
+        if (lastScreenBills.put(pkg, key) == key) {
+            if (pkg == PKG_WECHAT) enrichRepeatedWechatScreen(context, bill)
+            return
+        }
         onNew()
         dispatchIfFresh(context, pkg, bill)
+    }
+
+    private fun enrichRepeatedWechatScreen(context: Context, bill: ParsedBill) {
+        if (bill.note != "微信支付") return
+        val now = SystemClock.elapsedRealtime()
+        val wallTime = System.currentTimeMillis()
+        recentBills.singleOrNull {
+            it.wechatPurchaseSession == wechatPurchaseSession && now - it.capturedAt < it.lifetime &&
+                sameRecentBill(it.bill, bill, wallTime, allowMissingOrder = true)
+        }?.let { enrichWechatDraft(context, it, bill) }
     }
 
     private fun distinctAmounts(matches: Sequence<MatchResult>): List<Double> = matches
@@ -839,35 +887,49 @@ object AutoBillParser {
         val ageClock = SystemClock.elapsedRealtime()
         val now = System.currentTimeMillis()
         recentBills.removeAll {
-            val retention = if (it.draftId != null && (it.wechatPurchaseSession != null || it.pkg == PKG_ALIPAY)) {
-                DRAFT_TTL_MS
-            } else it.lifetime
+            val retention = if (it.draftId != null) DRAFT_TTL_MS else it.lifetime
             ageClock - it.capturedAt >= retention
         }
         val purchaseSession = wechatPurchaseSession.takeIf { pkg == PKG_WECHAT && bill.note == "微信支付" }
-        if (recentBills.any {
-                it.pkg == pkg && it.wechatPurchaseSession == purchaseSession && ageClock - it.capturedAt < it.lifetime &&
-                    sameRecentBill(it.bill, bill, now, allowMissingOrder = purchaseSession != null)
+        val sameSource = recentBills.filter {
+            it.pkg == pkg && it.wechatPurchaseSession == purchaseSession && ageClock - it.capturedAt < it.lifetime &&
+                sameRecentBill(it.bill, bill, now, allowMissingOrder = purchaseSession != null)
+        }
+        if (sameSource.isNotEmpty()) {
+            if (purchaseSession != null) sameSource.singleOrNull()?.let {
+                enrichWechatDraft(context, it, bill)
             }
-        ) {
             WalletRemarkTrace.draft(pkg, "recent_duplicate", bill)
             return null
         }
         val currentBill = RecentBill(pkg, bill, ageClock, purchaseSession)
-        if (AutoBillRules.takeDuplicate(pkg, bill, ageClock, now)) {
+        val pairingBill = if (observedAt != null && bill.occurredAt == null) bill.copy(occurredAt = observedAt) else bill
+        val existingId = AutoBillRules.takeDuplicate(pkg, pairingBill, ageClock, now)
+        if (existingId != null) {
             recentBills.add(currentBill)
+            if (purchaseSession != null) {
+                val bank = recentBills.firstOrNull { it.pkg == PKG_CCB && it.draftId == existingId }
+                if (bank != null) {
+                    currentBill.draftId = existingId
+                    currentBill.occurredAt = bank.occurredAt
+                    currentBill.noteEdited = bank.noteEdited
+                    // A later receipt can still enrich the bank draft when the first wallet capture has no fields.
+                    currentBill.previousWechatNotes.add(AutoBillRules.note(bank.bill))
+                    enrichWechatDraft(context, currentBill, bill.copy(bankLast4 = bank.bill.bankLast4))
+                }
+            }
             Log.i("VeriAutoBill", "Duplicate payment suppressed across platforms")
             WalletRemarkTrace.draft(pkg, "cross_platform_duplicate", bill)
             return null
         }
         val occurredAt = bill.occurredAt ?: observedAt ?: now
         val id = writeDraft(context, pkg, bill, now, occurredAt) ?: return null
-        if (purchaseSession != null || pkg == PKG_ALIPAY) {
+        if (purchaseSession != null || pkg == PKG_ALIPAY || pkg == PKG_CCB) {
             currentBill.draftId = id
             currentBill.occurredAt = occurredAt
         }
         recentBills.add(currentBill)
-        AutoBillRules.remember(pkg, bill, ageClock, now)
+        AutoBillRules.remember(pkg, pairingBill, ageClock, now, id)
         return id
     }
 

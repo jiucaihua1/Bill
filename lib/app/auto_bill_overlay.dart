@@ -96,6 +96,10 @@ class AutoBillOverlayBridge {
     r'(?:[·:：\-—]?自动识别)?[。.!！]?$',
   );
   static Future<void> _lastLedgerWrite = Future<void>.value();
+  static final _wechatRemarks =
+      StreamController<Map<Object?, Object?>>.broadcast();
+  static Stream<Map<Object?, Object?>> get wechatRemarks =>
+      _wechatRemarks.stream;
 
   static String entryIdForDraft(String id) => 'auto-bill-$id';
 
@@ -118,10 +122,13 @@ class AutoBillOverlayBridge {
       }
       final args = call.arguments;
       if (args is! Map<Object?, Object?>) return null;
+      if (call.method == 'enrichWechatNote') {
+        _wechatRemarks.add(args);
+        return _enrichWechatNote(controller, args);
+      }
       return switch (call.method) {
         'prepare' => _prepare(controller, args),
         'save' => commit(controller, args),
-        'enrichWechatNote' => _enrichWechatNote(controller, args),
         'correctAlipayNote' => _correctAlipayNote(controller, args),
         _ => throw MissingPluginException(call.method),
       };
@@ -169,11 +176,16 @@ class AutoBillOverlayBridge {
     required String note,
     required double amount,
     required int timestamp,
+    bool allowEarlierNote = false,
   }) {
     if (supplement == null ||
-        supplement['before'] != note ||
         supplement['amount'] != amount ||
         supplement['occurredAt'] != timestamp) {
+      return null;
+    }
+    final previous = supplement['previousNotes'];
+    if (supplement['before'] != note &&
+        !(allowEarlierNote && previous is List && previous.contains(note))) {
       return null;
     }
     return supplement['note'] as String?;
@@ -188,7 +200,11 @@ class AutoBillOverlayBridge {
     final entry = controller.entries
         .where((entry) => entry.id == entryIdForDraft(id))
         .firstOrNull;
-    if (entry == null || entry.type != EntryType.expense) return false;
+    if (entry == null ||
+        entry.type != EntryType.expense ||
+        entry.currencyCode != 'CNY') {
+      return false;
+    }
     final note = _matchingDraftRemark(
       supplement,
       note: entry.note,
@@ -401,14 +417,18 @@ class AutoBillOverlayBridge {
     if (normalized <= 0) return false;
     var finalNote = note.trim();
     final supplementMethod = switch (source) {
-      'com.tencent.mm' when type == EntryType.expense => 'wechatNoteSupplement',
+      'com.tencent.mm' || 'com.chinamworld.main'
+          when type == EntryType.expense =>
+        'wechatNoteSupplement',
       _alipay when type != EntryType.transfer => 'alipayNoteSupplement',
       _ => null,
     };
-    if (supplementMethod != null) {
+    final noteEdited = args['noteEdited'] == true;
+    if (supplementMethod != null &&
+        (!noteEdited || supplementMethod == 'wechatNoteSupplement')) {
       try {
         final supplement = await _channel.invokeMapMethod<Object?, Object?>(
-          supplementMethod,
+          noteEdited ? 'keepEditedWechatNote' : supplementMethod,
           id,
         );
         finalNote =
@@ -417,6 +437,7 @@ class AutoBillOverlayBridge {
               note: finalNote,
               amount: normalized,
               timestamp: timestamp,
+              allowEarlierNote: true,
             ) ??
             finalNote;
       } on MissingPluginException {
